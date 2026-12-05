@@ -1,0 +1,2 @@
+# Runtime uses only the Python 3.11 standard library (http.server, sqlite3,
+# fcntl, urllib). This file exists so packaging tools have a dependency list.
