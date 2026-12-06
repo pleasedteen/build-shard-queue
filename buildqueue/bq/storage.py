@@ -37,7 +37,20 @@ PLAN_SEQ = -1
 
 
 class Driver(abc.ABC):
-    """All methods are atomic with respect to other driver calls."""
+    """All methods are atomic with respect to other driver calls.
+
+    Manifest *source*: a streaming plan may carry a ``source`` digest
+    identifying the exact manifest the worker is about to stream (see
+    :func:`manifest_source`).  The batch remembers the digest that
+    produced its staged/accepted manifest.  A chunk or completion whose
+    digest differs from the remembered one starts a new manifest
+    generation: shard tasks staged for the previous version are
+    discarded before the new prefix is appended, the batch stays in
+    ``planning`` and shards therefore remain unclaimable until the new
+    manifest is fully accepted.  Uploads with the same digest (or
+    without one, for backwards compatibility) resume from the accepted
+    prefix and only fill missing chunks.
+    """
 
     # -- lifecycle -------------------------------------------------------
     @abc.abstractmethod
@@ -102,7 +115,7 @@ class Driver(abc.ABC):
 
         Rejected unless the planning claim is still live.  Idempotent for
         identical already-accepted sequences.  Returns the current
-        progress ``{"accepted": n}``.
+        progress ``{"accepted": n, "next_seq": n}``.
         """
 
     @abc.abstractmethod
@@ -111,11 +124,24 @@ class Driver(abc.ABC):
         batch_id: str,
         token: str,
         now: float,
+        source: Optional[str] = None,
+        declared_count: Optional[int] = None,
     ) -> dict[str, Any]:
         """Accept the full manifest and materialize pending shard tasks.
 
         An empty manifest completes the batch immediately.  Otherwise the
         batch moves to ``validating`` and the planning task terminates.
+        The claimed manifest generation is committed as the batch's
+        authoritative one.
+
+        A shortened re-planning manifest is accepted the same way: the
+        batch leaves ``planning`` only after the whole (shorter) manifest
+        is accepted, and the leftover shard tasks are discarded atomically
+        — shards of the superseded generation are never claimable.
+
+        ``declared_count`` is the plan length the claimant read; when
+        given it must equal the staged shard count, so a half-uploaded
+        manifest can never be accepted as complete.
         """
 
     @abc.abstractmethod
@@ -130,7 +156,12 @@ class Driver(abc.ABC):
 
     @abc.abstractmethod
     def get_manifest_progress(self, batch_id: str) -> dict[str, Any]:
-        """Return ``{"accepted": n, "next_seq": n}`` for resume support."""
+        """Return ``{"accepted": n, "next_seq": n, "source": <digest|None>}``.
+
+        ``source`` is the digest of the manifest generation the accepted
+        prefix belongs to; a planner compares it with its own digest to
+        decide between resuming and starting a new version at seq 0.
+        """
 
     # -- shard validation ------------------------------------------------
     @abc.abstractmethod
@@ -164,6 +195,55 @@ class Driver(abc.ABC):
 
 
 Clock = Callable[[], float]
+
+
+def shard_identity(shard: dict[str, Any]) -> str:
+    """Canonical identity of one manifest entry.
+
+    The fields that decide what a validator does are hashed: the shard
+    id, the payload file, its size and its expected checksum.  Anything
+    that changes either identity or validated content therefore changes
+    the digest, which is what tells the server a manifest was revised.
+    Each field is length-prefixed and carries an explicit presence
+    marker so an absent field differs from an explicitly empty one and
+    a value containing the separator cannot collide with another split.
+    """
+    parts: list[str] = []
+    for key in ("shard_id", "file", "size", "checksum"):
+        if key in shard:
+            value = str(shard[key])
+            parts.append(f"{len(value)}:{value}")
+        else:
+            parts.append("-")
+    return "|".join(parts)
+
+
+def manifest_digest(count: int, identities: Any) -> str:
+    """Digest over the plan length plus the ordered shard identities.
+
+    Streaming-friendly: callers may pass an iterator of identity strings
+    so a large manifest never has to be materialized.  Two runs reading
+    the same plan document produce the same digest and may resume each
+    other's accepted prefix; a re-generated (changed or shortened) plan
+    yields a different digest, so the server discards the stale prefix
+    instead of mixing versions.
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    digest.update(str(count).encode("ascii"))
+    for identity in identities:
+        digest.update(b"\x00")
+        digest.update(str(identity).encode("utf-8"))
+    return digest.hexdigest()[:32]
+
+
+def manifest_source(shards: list[dict[str, Any]]) -> str:
+    """Digest of a complete plan document (list of shard dicts)."""
+    return manifest_digest(len(shards), (shard_identity(s) for s in shards))
+
+
+EMPTY_MANIFEST_SOURCE = manifest_digest(0, ())
 
 
 def system_clock() -> float:

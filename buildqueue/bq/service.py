@@ -62,8 +62,17 @@ class QueueService:
     ) -> dict[str, Any]:
         return self.driver.add_manifest_chunk(batch_id, token, body, self.now)
 
-    def complete_manifest(self, batch_id: str, token: str) -> dict[str, Any]:
-        return self.driver.complete_manifest(batch_id, token, self.now)
+    def complete_manifest(
+        self,
+        batch_id: str,
+        token: str,
+        source: Optional[str] = None,
+        declared_count: Optional[int] = None,
+    ) -> dict[str, Any]:
+        return self.driver.complete_manifest(
+            batch_id, token, self.now,
+            source=source, declared_count=declared_count,
+        )
 
     def fail_batch(self, batch_id: str, token: str, reason: str) -> dict[str, Any]:
         return self.driver.fail_batch(batch_id, token, reason, self.now)

@@ -27,12 +27,15 @@ from .storage import (
     PLAN_SEQ,
     SHARD,
     Driver,
+    EMPTY_MANIFEST_SOURCE,
+    shard_identity,
 )
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS batches (
     id            TEXT PRIMARY KEY,
     state         TEXT NOT NULL,
+    manifest_source TEXT,
     total_shards  INTEGER NOT NULL DEFAULT 0,
     done_shards   INTEGER NOT NULL DEFAULT 0,
     failed_shards INTEGER NOT NULL DEFAULT 0,
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     attempts          INTEGER NOT NULL DEFAULT 0,
     payload           TEXT NOT NULL DEFAULT '{}',
     result            TEXT,
+    replayed_token    TEXT,
     created_at        REAL NOT NULL,
     claimed_at        REAL,
     lease_expires_at  REAL,
@@ -80,6 +84,23 @@ class SQLiteDriver(Driver):
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        # migrate a database created before manifest-source tracking
+        cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(batches)").fetchall()
+        }
+        if "manifest_source" not in cols:
+            self._conn.execute(
+                "ALTER TABLE batches ADD COLUMN manifest_source TEXT"
+            )
+        task_cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        if "replayed_token" not in task_cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN replayed_token TEXT"
+            )
 
     # ------------------------------------------------------------------ #
     # helpers
@@ -250,6 +271,7 @@ class SQLiteDriver(Driver):
     # ------------------------------------------------------------------ #
     def add_manifest_chunk(self, batch_id, token, shards, now) -> dict[str, Any]:
         shards = _validate_shard_list(shards)
+        source = shards["source"]
         with self._lock, self._conn:
             conn = self._conn
             batch = self._get_batch_row(conn, batch_id)
@@ -258,23 +280,47 @@ class SQLiteDriver(Driver):
             plan = self._plan_task_row(conn, batch_id)
             self._require_live_plan(plan, token, now)
 
+            next_seq = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE batch_id=? AND kind=?",
+                (batch_id, SHARD),
+            ).fetchone()["n"]
+            if source is not None and source != batch["manifest_source"]:
+                # A different manifest version: the staged prefix belongs to
+                # the superseded version and must not leak into the new one.
+                # Shards of a planning batch are never claimable, so every
+                # staged task here is still pending; drop them atomically.
+                conn.execute(
+                    "DELETE FROM tasks WHERE batch_id=? AND kind=?",
+                    (batch_id, SHARD),
+                )
+                conn.execute(
+                    """UPDATE batches SET manifest_source=?,
+                          total_shards=0, done_shards=0, failed_shards=0,
+                          updated_at=? WHERE id=?""",
+                    (source, now, batch_id),
+                )
+                next_seq = 0
+            elif source is not None and batch["manifest_source"] is None:
+                conn.execute(
+                    "UPDATE batches SET manifest_source=? WHERE id=?",
+                    (source, batch_id),
+                )
+
             existing = {
-                r["seq"]: r
+                r["seq"]: json.loads(r["payload"])
                 for r in conn.execute(
                     "SELECT * FROM tasks WHERE batch_id=? AND kind=? ORDER BY seq",
                     (batch_id, SHARD),
                 ).fetchall()
             }
-            next_seq = len(existing)
             start = _chunk_start(shards, next_seq)
             for offset, shard in enumerate(shards["items"]):
                 seq = start + offset
                 if seq < next_seq:
                     # idempotent re-delivery of an already accepted prefix
-                    old = json.loads(existing[seq]["payload"])
-                    if old.get("shard_id") != shard["shard_id"]:
+                    if shard_identity(existing[seq]) != shard_identity(shard):
                         raise Conflict(
-                            f"seq {seq} already accepted with a different shard_id"
+                            f"seq {seq} already accepted with a different payload"
                         )
                     continue
                 if seq != next_seq:
@@ -302,7 +348,9 @@ class SQLiteDriver(Driver):
             )
             return {"accepted": next_seq, "next_seq": next_seq}
 
-    def complete_manifest(self, batch_id, token, now) -> dict[str, Any]:
+    def complete_manifest(
+        self, batch_id, token, now, source=None, declared_count=None
+    ) -> dict[str, Any]:
         with self._lock, self._conn:
             conn = self._conn
             batch = self._get_batch_row(conn, batch_id)
@@ -314,6 +362,34 @@ class SQLiteDriver(Driver):
                 "SELECT COUNT(*) AS n FROM tasks WHERE batch_id=? AND kind=?",
                 (batch_id, SHARD),
             ).fetchone()["n"]
+            if source is not None and source != batch["manifest_source"]:
+                if total:
+                    # A non-empty prefix staged for a different version was
+                    # never re-uploaded under the claiming version: refuse
+                    # to accept a manifest we do not actually hold.  The
+                    # only version that may complete without uploads is the
+                    # empty manifest, which wins over the stale prefix.
+                    if source != EMPTY_MANIFEST_SOURCE:
+                        raise Conflict(
+                            "manifest version changed; upload the new manifest "
+                            "before completing"
+                        )
+                    conn.execute(
+                        "DELETE FROM tasks WHERE batch_id=? AND kind=?",
+                        (batch_id, SHARD),
+                    )
+                    total = 0
+                conn.execute(
+                    "UPDATE batches SET manifest_source=? WHERE id=?",
+                    (source, batch_id),
+                )
+            if declared_count is not None and declared_count != total:
+                # The claimant did not stage the whole manifest it read:
+                # accepting now would silently shorten the plan.
+                raise Conflict(
+                    f"manifest incomplete: {total} shard(s) staged, "
+                    f"{declared_count} declared"
+                )
             if total == 0:
                 # empty manifest: accepted means immediately complete
                 conn.execute(
@@ -361,12 +437,16 @@ class SQLiteDriver(Driver):
 
     def get_manifest_progress(self, batch_id: str) -> dict[str, Any]:
         with self._lock:
-            self._get_batch_row(self._conn, batch_id)
+            batch = self._get_batch_row(self._conn, batch_id)
             n = self._conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks WHERE batch_id=? AND kind=?",
                 (batch_id, SHARD),
             ).fetchone()["n"]
-            return {"accepted": n, "next_seq": n}
+            return {
+                "accepted": n,
+                "next_seq": n,
+                "source": batch["manifest_source"],
+            }
 
     # ------------------------------------------------------------------ #
     # shard receipts
@@ -384,7 +464,11 @@ class SQLiteDriver(Driver):
             if row["kind"] != SHARD:
                 raise InvalidRequest("task is not a shard task")
             if row["state"] in (DONE, FAILED):
-                # idempotent re-delivery of an already accepted receipt
+                # Idempotent only for the claim that produced the accepted
+                # receipt.  A stale owner retrying after another worker took
+                # over is a late submission and must be refused.
+                if row["replayed_token"] not in (None, token):
+                    raise LeaseLost("receipt was accepted under another claim")
                 return self._task_dict(row)
             if row["state"] != CLAIMED:
                 # pending (e.g. after restart or lease hand-over): stale token
@@ -395,8 +479,9 @@ class SQLiteDriver(Driver):
             conn.execute(
                 """UPDATE tasks SET state=?, result=?, claim_token=NULL,
                       claim_worker=NULL, claimed_at=NULL,
-                      lease_expires_at=NULL, updated_at=? WHERE id=?""",
-                (status, json.dumps(result), now, task_id),
+                      lease_expires_at=NULL, replayed_token=?,
+                      updated_at=? WHERE id=?""",
+                (status, json.dumps(result), token, now, task_id),
             )
             if status == DONE:
                 conn.execute(
@@ -479,6 +564,11 @@ def _validate_shard_list(body: Any) -> dict[str, Any]:
     start = body.get("start_seq", 0)
     if not isinstance(start, int) or start < 0:
         raise InvalidRequest("start_seq must be a non-negative integer")
+    source = body.get("source")
+    if source is not None and (
+        not isinstance(source, str) or not source.strip()
+    ):
+        raise InvalidRequest("source must be a non-empty string when given")
     items: list[dict[str, Any]] = []
     for raw in body["shards"]:
         if not isinstance(raw, dict):
@@ -499,7 +589,7 @@ def _validate_shard_list(body: Any) -> dict[str, Any]:
             if key not in ("shard_id", "size", "checksum"):
                 shard[key] = raw[key]
         items.append(shard)
-    return {"start": start, "items": items}
+    return {"start": start, "items": items, "source": source}
 
 
 def _chunk_start(shards: dict[str, Any], next_seq: int) -> int:

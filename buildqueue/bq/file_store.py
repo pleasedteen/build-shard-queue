@@ -35,6 +35,8 @@ from .storage import (
     PLAN_SEQ,
     SHARD,
     Driver,
+    EMPTY_MANIFEST_SOURCE,
+    shard_identity,
 )
 
 
@@ -143,6 +145,7 @@ class FileDriver(Driver):
             state["batches"][batch_id] = {
                 "id": batch_id,
                 "state": B_PLANNING,
+                "manifest_source": None,
                 "total_shards": 0,
                 "done_shards": 0,
                 "failed_shards": 0,
@@ -163,6 +166,7 @@ class FileDriver(Driver):
                 "attempts": 0,
                 "payload": {},
                 "result": None,
+                "replayed_token": None,
                 "created_at": now,
                 "claimed_at": None,
                 "lease_expires_at": None,
@@ -245,6 +249,7 @@ class FileDriver(Driver):
     # ------------------------------------------------------------------ #
     def add_manifest_chunk(self, batch_id, token, shards, now) -> dict[str, Any]:
         parsed = _validate_shard_list(shards)
+        source = parsed["source"]
         with self._locked(True) as state:
             batch = self._get_batch(state, batch_id)
             if batch["state"] != B_PLANNING:
@@ -253,6 +258,22 @@ class FileDriver(Driver):
             plan = self._plan_task(state, batch_id)
             self._require_live_plan(plan, token, now)
 
+            if source is not None and source != batch.get("manifest_source"):
+                # Different manifest version: discard the staged prefix of the
+                # superseded version (shards of a planning batch are never
+                # claimable, so all of them are still pending) and start over.
+                for tid in [
+                    t["id"]
+                    for t in self._shards_of(state, batch_id)
+                ]:
+                    del state["tasks"][tid]
+                batch["manifest_source"] = source
+                batch["total_shards"] = 0
+                batch["done_shards"] = 0
+                batch["failed_shards"] = 0
+            elif source is not None and batch.get("manifest_source") is None:
+                batch["manifest_source"] = source
+
             existing = self._shards_of(state, batch_id)
             by_seq = {t["seq"]: t for t in existing}
             next_seq = len(existing)
@@ -260,10 +281,13 @@ class FileDriver(Driver):
             for offset, shard in enumerate(parsed["items"]):
                 seq = start + offset
                 if seq < next_seq:
-                    if by_seq[seq]["payload"].get("shard_id") != shard["shard_id"]:
+                    if (
+                        shard_identity(by_seq[seq]["payload"])
+                        != shard_identity(shard)
+                    ):
 
                         raise Conflict(
-                            f"seq {seq} already accepted with a different shard_id"
+                            f"seq {seq} already accepted with a different payload"
                         )
                     continue
                 if seq != next_seq:
@@ -282,6 +306,7 @@ class FileDriver(Driver):
                     "attempts": 0,
                     "payload": shard,
                     "result": None,
+                    "replayed_token": None,
                     "created_at": now,
                     "claimed_at": None,
                     "lease_expires_at": None,
@@ -291,7 +316,9 @@ class FileDriver(Driver):
             batch["updated_at"] = now
             return {"accepted": next_seq, "next_seq": next_seq}
 
-    def complete_manifest(self, batch_id, token, now) -> dict[str, Any]:
+    def complete_manifest(
+        self, batch_id, token, now, source=None, declared_count=None
+    ) -> dict[str, Any]:
         with self._locked(True) as state:
             batch = self._get_batch(state, batch_id)
             if batch["state"] != B_PLANNING:
@@ -300,6 +327,24 @@ class FileDriver(Driver):
             plan = self._plan_task(state, batch_id)
             self._require_live_plan(plan, token, now)
             total = len(self._shards_of(state, batch_id))
+            if source is not None and source != batch.get("manifest_source"):
+                if total:
+                    # Do not accept a manifest whose chunks were never staged
+                    # under this version.  Only an empty manifest may win.
+                    if source != EMPTY_MANIFEST_SOURCE:
+                        raise Conflict(
+                            "manifest version changed; upload the new manifest "
+                            "before completing"
+                        )
+                    for tid in [t["id"] for t in self._shards_of(state, batch_id)]:
+                        del state["tasks"][tid]
+                    total = 0
+                batch["manifest_source"] = source
+            if declared_count is not None and declared_count != total:
+                raise Conflict(
+                    f"manifest incomplete: {total} shard(s) staged, "
+                    f"{declared_count} declared"
+                )
             if total == 0:
                 batch["state"] = B_COMPLETED
                 batch["total_shards"] = 0
@@ -332,9 +377,13 @@ class FileDriver(Driver):
 
     def get_manifest_progress(self, batch_id: str) -> dict[str, Any]:
         with self._locked(False) as state:
-            self._get_batch(state, batch_id)
+            batch = self._get_batch(state, batch_id)
             n = len(self._shards_of(state, batch_id))
-            return {"accepted": n, "next_seq": n}
+            return {
+                "accepted": n,
+                "next_seq": n,
+                "source": batch.get("manifest_source"),
+            }
 
     # ------------------------------------------------------------------ #
     # shard receipts
@@ -351,6 +400,10 @@ class FileDriver(Driver):
             if task["kind"] != SHARD:
                 raise InvalidRequest("task is not a shard task")
             if task["state"] in (DONE, FAILED):
+                # Idempotent only for the claim that produced the receipt.
+                # A stale owner retrying after a hand-over is refused.
+                if task.get("replayed_token") not in (None, token):
+                    raise LeaseLost("receipt was accepted under another claim")
                 return json.loads(json.dumps(task))
             if task["state"] != CLAIMED:
                 # pending (e.g. after restart or lease hand-over): stale token
@@ -359,6 +412,7 @@ class FileDriver(Driver):
                 raise LeaseLost("shard claim expired or held by another worker")
             task["state"] = status
             task["result"] = {"status": status, "detail": detail}
+            task["replayed_token"] = token
             task["claim_token"] = None
             task["claim_worker"] = None
             task["claimed_at"] = None

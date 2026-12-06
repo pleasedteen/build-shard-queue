@@ -25,6 +25,7 @@ import threading
 
 from .checksum import read_plan
 from .client import APIError, Client
+from .storage import manifest_source
 from .workers_common import Heartbeat, install_signal_handlers, is_lease_lost
 
 log = logging.getLogger("bq.planner")
@@ -111,10 +112,27 @@ class Planner:
         )
         heartbeat.start()
         try:
-            # resume: never re-enumerate what the server already accepted
+            # The digest identifies this exact manifest version.  A worker
+            # taking over from another one compares it with the digest the
+            # server staged; same digest -> resume, different -> restart at 0.
+            source = manifest_source(shards)
             progress = self.client.manifest_progress(batch_id)
-            start = progress["next_seq"]
-            log.info("[%s] resuming %s at seq %d", self.worker_id, batch_id, start)
+            if progress.get("source") == source and progress["next_seq"] <= len(shards):
+                start = progress["next_seq"]
+                log.info(
+                    "[%s] resuming %s from seq %d (%d shard(s) total)",
+                    self.worker_id,
+                    batch_id,
+                    start,
+                    len(shards),
+                )
+            else:
+                start = 0
+                log.info(
+                    "[%s] starting new manifest version for %s at seq 0",
+                    self.worker_id,
+                    batch_id,
+                )
 
             if self.stall:
                 # hang without heartbeat: lease must expire and be reclaimed
@@ -129,7 +147,8 @@ class Planner:
                 if heartbeat.lost:
                     raise APIError(409, {"error": "lease_lost", "message": "heartbeat failed"})
                 chunk = shards[start : start + self.chunk_size]
-                self.client.append_manifest(batch_id, token, chunk, start)
+                self.client.append_manifest(batch_id, token, chunk, start,
+                                            source=source)
                 log.info(
                     "[%s] uploaded %s seq %d..%d",
                     self.worker_id,
@@ -155,7 +174,9 @@ class Planner:
                 if self.sleep_seconds:
                     stop_event.wait(self.sleep_seconds)
 
-            batch = self.client.complete_manifest(batch_id, token)["batch"]
+            batch = self.client.complete_manifest(
+                batch_id, token, source=source, declared_count=len(shards)
+            )["batch"]
             log.info(
                 "[%s] manifest of %s accepted; batch state=%s total=%d",
                 self.worker_id,

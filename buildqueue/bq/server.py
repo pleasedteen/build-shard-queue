@@ -207,7 +207,25 @@ class QueueHTTPHandler(BaseHTTPRequestHandler):
 
     def _op_manifest_complete(self, args: dict[str, str]) -> None:
         body = self._read_json()
-        batch = self.service.complete_manifest(args["batch_id"], self._token())
+        source = body.get("source")
+        if source is not None and (
+            not isinstance(source, str) or not source.strip()
+        ):
+            from .errors import InvalidRequest
+
+            raise InvalidRequest("source must be a non-empty string when given")
+        declared = body.get("total_shards")
+        if declared is not None and (
+            not isinstance(declared, int) or isinstance(declared, bool)
+            or declared < 0
+        ):
+            from .errors import InvalidRequest
+
+            raise InvalidRequest("total_shards must be a non-negative integer")
+        batch = self.service.complete_manifest(
+            args["batch_id"], self._token(), source=source,
+            declared_count=declared,
+        )
         _json_response(self, 200, {"batch": batch})
 
     def _op_batch_fail(self, args: dict[str, str]) -> None:

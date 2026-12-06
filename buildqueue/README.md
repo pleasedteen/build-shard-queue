@@ -48,6 +48,9 @@
 | 内存开销与清单总长无关 | 清单按 chunk 流式追加、单请求体受 `--max-body-bytes` 限制；查询分片走 `LIMIT/OFFSET` 分页，从不整表加载 |
 | 一个规划暂停上传不阻塞其他批次 | 额度按任务而非批次计数；其他批次已领取任务的提交与新派发独立进行（见 `test_paused_planner_does_not_block_other_batches` 与 e2e） |
 | 上传失败可恢复 | 已接受前缀可通过 `GET .../manifest/progress` 查询；重复投递相同前缀幂等，乱序/空洞返回 `400/409` |
+| 换手时读到另一版清单不污染派工 | 规划进程用整份计划的摘要作 `source`；同一 `source` 从已接受前缀续传、只补缺失分片；不同 `source` 即视为改版，先丢弃旧暂存前缀（整份新清单验收前分片一律不可领取） |
+| 缩短清单、空清单的换手 | 缩短清单在整份新清单验收前不得领取分片，验收时同事务丢弃旧版本多出的分片；空清单验收即完工，且可覆盖旧暂存前缀 |
+| 旧领取的迟到上传/回执一律拒绝 | 每次上传、完成与分片回执都重校验 `token + 租约`；换手、重启后旧 token 直接 `409 lease_lost` |
 
 ---
 
@@ -112,9 +115,9 @@ python3 -m bq.cli health                       # 容量、租约、各状态计�
 | POST | `/batches` | 建批次，body `{"batch_id": "b1"}` → 201，同时生成 pending 规划任务 |
 | GET | `/batches/{id}` | 批次状态（state、total/done/failed_shards、completed_at…） |
 | POST | `/batches/{id}/manifest/chunks` | **流式上传清单块**，header 带 token；body 见下 |
-| POST | `/batches/{id}/manifest/complete` | 声明清单完整；接受后批次进入 validating（空清单直接 completed） |
+| POST | `/batches/{id}/manifest/complete` | 声明清单完整（带 `source` 与 `total_shards`）；接受后批次进入 validating（空清单直接 completed）。片数与暂存不一致返回 409 |
 | POST | `/batches/{id}/fail` | 规划失败，body `{"reason": "..."}`，批次 failed |
-| GET | `/batches/{id}/manifest/progress` | 已接受前缀 `{"accepted": n, "next_seq": n}`，用于断点续传 |
+| GET | `/batches/{id}/manifest/progress` | 已接受前缀与版本摘要 `{"accepted": n, "next_seq": n, "source": ...}`，用于断点续传/判断是否改版 |
 | GET | `/batches/{id}/shards?offset=0&limit=100` | 分片结果分页（默认 100，上限 1000） |
 | POST | `/claim?wait=20&kind=plan\|shard` | 长轮询领取；无任务 25s 内循环，仍无则 **204**；成功 200 |
 | POST | `/tasks/{id}/renew` | 续租（header token），返回新的 `lease_expires_at` |
@@ -126,6 +129,7 @@ python3 -m bq.cli health                       # 容量、租约、各状态计�
 ```json
 {
   "start_seq": 0,
+  "source": "0123ab...",
   "shards": [
     {"shard_id": "demo-s0000", "file": "shard-0000.bin", "size": 4096,
      "checksum": "ab12..."}
@@ -133,9 +137,22 @@ python3 -m bq.cli health                       # 容量、租约、各状态计�
 }
 ```
 
-* `start_seq` 必须接上已接受前缀；相同前缀重投幂等，已接受 seq 上
-  `shard_id` 不一致返回 409，出现空洞返回 400。
+* `source` 是**整份计划文档的摘要**（长度 + 每个分片的 identity：shard_id、
+  文件、大小、校验和），规划进程计算一次、随每个块与其后的
+  `manifest/complete` 一并提交。
+* 同一 `source`：视为同源重跑，`start_seq` 接上已接受前缀即可续传，
+  该类里重复投递相同前缀幂等，已接受 seq 上内容不一致返回 409，空洞返回 400。
+* 不同 `source`：视为改版。服务端在同一事务里**丢弃旧暂存前缀**，从 seq 0
+  重新接收；整份新清单 `manifest/complete` 验收通过前，批次保持在
+  `planning`，分片对 claim 不可见。
+* `manifest/complete` 也带 `source`。若已暂存前缀属于别的版本、却未重新上传
+  就声明完成，返回 409；唯一例外是 **空清单**（`source` 为 0 分片的摘要），
+  它覆盖旧前缀并直接 `completed`。
+* 缩短清单即新版本：验收后按新长度建立分片任务，多出的旧分片随之丢弃；
+  派发结果与接手者清单逐序一致。
 * 单块大小即传输缓冲规模；服务端不持有“整份清单”的内存结构。
+* 规划进程在领取后先读 `progress`：`source` 相同则从 `next_seq` 续传，
+  否则从 0 重新上传。因此**换手读取另一版清单时旧暂存不会混入派工**。
 
 ### 领取响应
 
@@ -186,24 +203,35 @@ WAL 模式，所有状态变更走短 `BEGIN IMMEDIATE` 事务；读为 WAL 快�
 ```bash
 ./run_tests.sh                 # 等价 python3 tests/run_all.py
 ./run_tests.sh --store file    # 端到端改用文件后端
-./run_tests.sh --store both    # 两套后端各跑一遍端到端（约 42s）
+./run_tests.sh --store both    # 两套后端各跑一遍端到端
+
+# 单独离线验证两个后端的同源续传、改版、缩短与重启后换手：
+python3 tests/verify_manifest_versions.py
 ```
 
-输出分两段，结尾给出汇总与 `RESULT: ALL PASS / FAIL`，并校验 80 秒预算：
+输出分三段，结尾给出汇总与 `RESULT: ALL PASS / FAIL`，并校验 80 秒预算：
 
-1. **驱动一致性测试（28 项）**：SQLite + 文件双后端、假时钟，覆盖共享在途
+1. **驱动一致性测试（44 项）**：SQLite + 文件双后端、假时钟，覆盖共享在途
    上限、capacity=1 抽干大清单、空清单直完、续租、过期换手、重启保留、
-   幂等/空洞/冲突、分页、规划暂停不阻塞其他批次等。
-2. **多进程端到端（5 个真实子进程场景）**：
+   幂等/空洞/冲突、分页、规划暂停不阻塞其他批次，以及**同源续传只补缺失分片、
+   旧领取迟到上传/完成被拒、改版回滚、缩短清单整份验收、空清单覆盖、重启
+   保留版本摘要**。
+2. **清单版本离线验证（`tests/verify_manifest_versions.py`，两后端各 18 项）**：
+   一条命令、不启服务，直接对驱动验证同源续传/改版/缩短/空清单/重启换手。
+3. **多进程端到端（7 个真实子进程场景）**：
    * 多进程派工：2 规划/多校验进程并行跑 3 个批次（含空清单直完、真实 sha256 校验）；
    * **规划超时换手**：规划进程上传 10 片后停掉心跳，租约到期被第二个规划进程
      从 seq 10 续传并完工；
+   * **规划改版换手**：旧规划上传 12 片后租约到期，磁盘计划被改短为 18 片；接手者
+     读到新摘要，服务端回滚旧暂存前缀、只派发新版本，旧领取的迟到上传被拒；
+   * **重启后再换手**：上传 8 片后重启服务，已接受前缀与版本摘要保留，新规划从
+     seq 8 续传、派发逐序匹配、批次跑完；
    * **校验超时换手**：校验进程只占不续租，分片到期后被另一进程接手（`attempts≥2` 为证）；
    * **服务重启**：校验进行到 2/24 时杀掉服务与全部工作进程，重启后已接受回执
      保留、残留租约清空、新进程把批次跑完；
    * 真实失败回执：被篡改分片返回 `checksum mismatch`，批次仍正常完工。
 
-最近一次实测：`--store both` 全绿，耗时约 42s（预算 80s）。
+最近一次实测：`--store both` 全绿，耗时约 54s（预算 80s）。
 端到端的进程日志保存在临时目录并在失败时打印路径。
 
 ---
@@ -228,6 +256,7 @@ buildqueue/
 │   └── errors.py         # 错误类型 → HTTP 状态码
 ├── tests/
 │   ├── conformance.py    # 双后端一致性测试（unittest）
+│   ├── verify_manifest_versions.py  # 双后端清单版本离线验证（单命令）
 │   ├── e2e.py            # 多进程端到端场景
 │   └── run_all.py        # 一键测试入口
 ├── run_tests.sh

@@ -34,6 +34,7 @@ sys.path.insert(0, ROOT)
 
 from bq.client import Client  # noqa: E402
 from bq.fixture_gen import generate  # noqa: E402
+from bq.storage import manifest_source  # noqa: E402
 
 LEASE_SECONDS = 3.0
 CAPACITY = 2
@@ -41,6 +42,41 @@ CAPACITY = 2
 
 def log(msg: str) -> None:
     print(f"  {msg}", flush=True)
+
+
+def write_plan_variant(fixtures: str, batch_id: str, version: str,
+                       shards: int) -> str:
+    """Overwrite ``plans/<batch>.plan.json`` with a differently-versioned plan.
+
+    Shard ids and payload files are tagged with ``version`` so the new
+    manifest is genuinely distinct from any earlier one for the same
+    batch: same length but different ids/content, or a different length.
+    """
+    import hashlib
+
+    plans_dir = os.path.join(fixtures, "plans")
+    batch_dir = os.path.join(fixtures, batch_id)
+    os.makedirs(plans_dir, exist_ok=True)
+    os.makedirs(batch_dir, exist_ok=True)
+    entries = []
+    for i in range(shards):
+        name = f"{version}-shard-{i:04d}.bin"
+        payload = f"buildqueue {batch_id} {version} shard={i}\n".encode() * 128
+        payload = payload[: 64 * 1024] or b"x"
+        with open(os.path.join(batch_dir, name), "wb") as fh:
+            fh.write(payload)
+        entries.append(
+            {
+                "shard_id": f"{batch_id}-{version}-s{i:04d}",
+                "file": name,
+                "size": len(payload),
+                "checksum": hashlib.sha256(payload).hexdigest(),
+            }
+        )
+    path = os.path.join(plans_dir, batch_id + ".plan.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"batch_id": batch_id, "plan": entries}, fh)
+    return path
 
 
 class ProcessGroup:
@@ -349,6 +385,132 @@ def scenario_restart(group: ProcessGroup, server: Server,
     log("restart-f drained to completion after restart")
 
 
+def _read_plan_shards(fixtures: str, batch_id: str) -> list[dict]:
+    with open(os.path.join(fixtures, "plans", batch_id + ".plan.json"),
+              encoding="utf-8") as fh:
+        return json.load(fh)["plan"]
+
+
+def scenario_planner_revision(group: ProcessGroup, server: Server,
+                              fixtures: str) -> None:
+    """Section: a rescuer reads a *different* manifest version.
+
+    The first planner stages 12 shards of the original 24-shard plan and
+    then loses its lease.  The resuming planner finds a revised, shorter
+    plan on disk (18 different shards).  Its digest differs from the
+    staged one, so the server rolls the stale prefix back: only the new
+    version is dispatched, and the old owner's late upload/completion is
+    refused.
+    """
+    client = Client(server.url)
+    generate(fixtures, "revise-h", shards=24, shard_kb=1)
+    v1 = _read_plan_shards(fixtures, "revise-h")
+    client.create_batch("revise-h")
+
+    old = client.claim("planner-old", kind="plan", wait=5.0)
+    assert old is not None
+    old_token = old["token"]
+    src1 = manifest_source(v1)
+    for start in range(0, 12, 4):
+        client.append_manifest("revise-h", old_token, v1[start:start + 4],
+                               start, source=src1)
+    assert client.manifest_progress("revise-h")["accepted"] == 12
+    log("old planner staged 12 shards of version 1, then its lease lapses")
+
+    # revised plan on disk: shorter (18 shards) and different content
+    write_plan_variant(fixtures, "revise-h", "v2", 18)
+    v2 = _read_plan_shards(fixtures, "revise-h")
+    time.sleep(LEASE_SECONDS + 1.0)
+
+    group.start("planner-revise-rescue", [
+        "-m", "bq.planner", "--url", server.url,
+        "--plan-dir", os.path.join(fixtures, "plans"),
+        "--worker-id", "planner-revise-rescue", "--chunk-size", "5",
+        "--max-tasks", "1", "--exit-when-idle",
+    ])
+    batch = wait_for_batch(client, "revise-h", {"validating", "completed"}, 30)
+    assert batch["total_shards"] == 18, batch
+    progress = client.manifest_progress("revise-h")
+    assert progress["source"] == manifest_source(v2), progress
+    page = client.list_shards("revise-h", limit=100)
+    ids = [s["payload"]["shard_id"] for s in page["shards"]]
+    assert ids == [s["shard_id"] for s in v2], "stale version leaked into dispatch"
+    log("rescuer rolled back the stale prefix; only the revised 18 shards dispatched")
+
+    # the superseded claim cannot stage or accept anything any more
+    try:
+        client.append_manifest("revise-h", old_token, v1[12:16], 12, source=src1)
+    except Exception as exc:  # noqa: BLE001 - asserted below
+        assert getattr(exc, "status", None) == 409, exc
+    else:
+        raise AssertionError("late upload from the old claim was accepted")
+    log("late upload from the superseded claim rejected (409)")
+
+    group.start("validator-revise", [
+        "-m", "bq.validator", "--url", server.url,
+        "--plan-dir", fixtures,
+        "--worker-id", "validator-revise",
+        "--max-tasks", "18", "--exit-when-idle",
+    ])
+    final = wait_for_batch(client, "revise-h", {"completed"}, 30)
+    assert final["done_shards"] == 18 and final["failed_shards"] == 0, final
+    log("revise-h completed on the revised, shortened manifest")
+
+
+def scenario_restart_planner_handover(group: ProcessGroup, server: Server,
+                                      fixtures: str) -> None:
+    """Section: restart then coping with a manifest hand-over.
+
+    Accepts a manifest prefix, restarts the server (dropping leases but
+    keeping the accepted prefix and receipts), then a fresh planner
+    resumes from the same accepted prefix.  The resumed manifest is
+    accepted and the batch drains.
+    """
+    client = Client(server.url)
+    generate(fixtures, "resume-k", shards=20, shard_kb=1)
+    plan = _read_plan_shards(fixtures, "resume-k")
+    src = manifest_source(plan)
+    client.create_batch("resume-k")
+
+    old = client.claim("planner-old-k", kind="plan", wait=5.0)
+    assert old is not None
+    for start in range(0, 8, 4):
+        client.append_manifest("resume-k", old["token"], plan[start:start + 4],
+                               start, source=src)
+    assert client.manifest_progress("resume-k")["accepted"] == 8
+    log("staged 8 shards, then restarting the server")
+
+    group.stop_all()
+    assert server.proc is not None
+    server.stop()
+    server.start()
+    fresh = Client(server.url)
+    progress = fresh.manifest_progress("resume-k")
+    assert progress["accepted"] == 8 and progress["source"] == src, progress
+    log("accepted prefix and manifest version survived the restart")
+
+    group.start("planner-resume-k", [
+        "-m", "bq.planner", "--url", server.url,
+        "--plan-dir", os.path.join(fixtures, "plans"),
+        "--worker-id", "planner-resume-k", "--chunk-size", "6",
+        "--max-tasks", "1", "--exit-when-idle",
+    ])
+    batch = wait_for_batch(fresh, "resume-k", {"validating", "completed"}, 30)
+    assert batch["total_shards"] == 20, batch
+    page = fresh.list_shards("resume-k", limit=100)
+    ids = [s["payload"]["shard_id"] for s in page["shards"]]
+    assert ids == [s["shard_id"] for s in plan], "dispatch does not match the plan"
+    group.start("validator-resume-k", [
+        "-m", "bq.validator", "--url", server.url,
+        "--plan-dir", fixtures,
+        "--worker-id", "validator-resume-k",
+        "--max-tasks", "20", "--exit-when-idle",
+    ])
+    final = wait_for_batch(fresh, "resume-k", {"completed"}, 30)
+    assert final["done_shards"] == 20 and final["failed_shards"] == 0, final
+    log("resume-k: same-source planner hand-over after restart drained to completion")
+
+
 def scenario_failed_shard(group: ProcessGroup, server: Server,
                           fixtures: str) -> None:
     """Section 5: real checksum failure is recorded; batch still completes."""
@@ -397,6 +559,8 @@ def run(store: str) -> int:
     sections = [
         ("multi-process dispatch", scenario_full_pipeline),
         ("planner lease hand-over", scenario_planner_handover),
+        ("planner manifest revision", scenario_planner_revision),
+        ("restart then planner hand-over", scenario_restart_planner_handover),
         ("validator lease hand-over", scenario_validator_handover),
         ("server restart durability", scenario_restart),
         ("failed checksum receipt", scenario_failed_shard),

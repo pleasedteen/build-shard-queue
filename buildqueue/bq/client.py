@@ -95,18 +95,37 @@ class Client:
         return self._request("GET", f"/batches/{batch_id}/manifest/progress")
 
     def append_manifest(
-        self, batch_id: str, token: str, shards: list[dict[str, Any]], start_seq: int
+        self,
+        batch_id: str,
+        token: str,
+        shards: list[dict[str, Any]],
+        start_seq: int,
+        source: Optional[str] = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {"start_seq": start_seq, "shards": shards}
+        if source is not None:
+            body["source"] = source
         return self._request(
             "POST",
             f"/batches/{batch_id}/manifest/chunks",
-            {"start_seq": start_seq, "shards": shards},
+            body,
             token=token,
         )
 
-    def complete_manifest(self, batch_id: str, token: str) -> dict[str, Any]:
+    def complete_manifest(
+        self,
+        batch_id: str,
+        token: str,
+        source: Optional[str] = None,
+        declared_count: Optional[int] = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if source is not None:
+            body["source"] = source
+        if declared_count is not None:
+            body["total_shards"] = declared_count
         return self._request(
-            "POST", f"/batches/{batch_id}/manifest/complete", {}, token=token
+            "POST", f"/batches/{batch_id}/manifest/complete", body, token=token
         )
 
     def fail_batch(self, batch_id: str, token: str, reason: str) -> dict[str, Any]:

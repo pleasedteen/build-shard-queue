@@ -15,7 +15,7 @@ from bq.errors import Conflict, InvalidRequest, LeaseLost, NotFound
 from bq.file_store import FileDriver
 from bq.service import QueueService
 from bq.sqlite_store import SQLiteDriver
-from bq.storage import CLAIMED, DONE, PENDING
+from bq.storage import CLAIMED, DONE, PENDING, manifest_source
 
 
 class FakeClock:
@@ -279,6 +279,221 @@ class DriverConformance:
                 "A", plan_a["claim_token"],
                 {"start_seq": 0, "shards": _shards(1)},
             )
+
+    def _begin_validating(self, batch_id: str, shards: list[dict]) -> str:
+        """Create a batch and drive its manifest to accepted ('validating')."""
+        self.svc.create_batch(batch_id)
+        plan = self.svc.claim_task("p", kind="plan")
+        token = plan["claim_token"]
+        self.svc.add_manifest_chunk(
+            batch_id, token,
+            {"start_seq": 0, "shards": shards,
+             "source": manifest_source(shards)},
+        )
+        self.svc.complete_manifest(batch_id, token, source=manifest_source(shards))
+        return token
+
+    def test_same_source_resumes_only_missing_chunks(self):
+        self.svc.create_batch("b")
+        first = self.svc.claim_task("wA", kind="plan")
+        items = _shards(10)
+        src = manifest_source(items)
+        self.svc.add_manifest_chunk(
+            "b", first["claim_token"],
+            {"start_seq": 0, "shards": items[:4], "source": src},
+        )
+        # re-run of the *same* plan resumes: identical prefix is idempotent,
+        # only the missing suffix is appended
+        progress = self.svc.add_manifest_chunk(
+            "b", first["claim_token"],
+            {"start_seq": 0, "shards": items[:4], "source": src},
+        )
+        self.assertEqual(progress["next_seq"], 4)
+        progress = self.svc.add_manifest_chunk(
+            "b", first["claim_token"],
+            {"start_seq": 4, "shards": items[4:], "source": src},
+        )
+        self.assertEqual(progress["next_seq"], 10)
+        self.svc.complete_manifest("b", first["claim_token"], source=src)
+        self.assertEqual(self.svc.get_batch("b")["state"], "validating")
+        self.assertEqual(self.svc.manifest_progress("b")["source"], src)
+
+    def test_source_handover_resume_and_stale_upload_rejected(self):
+        self.svc.create_batch("b")
+        first = self.svc.claim_task("wA", kind="plan")
+        items = _shards(12)
+        src = manifest_source(items)
+        self.svc.add_manifest_chunk(
+            "b", first["claim_token"],
+            {"start_seq": 0, "shards": items[:5], "source": src},
+        )
+        self.clock.advance(5.1)  # lease lost
+        second = self.svc.claim_task("wB", kind="plan")
+        self.assertEqual(second["attempts"], 2)
+        progress = self.svc.manifest_progress("b")
+        self.assertEqual(progress["next_seq"], 5)
+        self.assertEqual(progress["source"], src)
+        # same plan resumes from seq 5
+        self.svc.add_manifest_chunk(
+            "b", second["claim_token"],
+            {"start_seq": 5, "shards": items[5:], "source": src},
+        )
+        # the stale owner cannot append or complete any more
+        with self.assertRaises(LeaseLost):
+            self.svc.add_manifest_chunk(
+                "b", first["claim_token"],
+                {"start_seq": 0, "shards": items[:5], "source": src},
+            )
+        with self.assertRaises(LeaseLost):
+            self.svc.complete_manifest("b", first["claim_token"], source=src)
+        self.svc.complete_manifest("b", second["claim_token"], source=src)
+        self.assertEqual(self.svc.get_batch("b")["total_shards"], 12)
+
+    def test_revised_manifest_discards_stale_prefix(self):
+        self.svc.create_batch("b")
+        plan = self.svc.claim_task("p", kind="plan")
+        token = plan["claim_token"]
+        old = _shards(6)
+        new = [
+            {"shard_id": f"r{i:04d}", "size": 20 + i, "checksum": f"new{i}"}
+            for i in range(4)
+        ]
+        old_src = manifest_source(old)
+        new_src = manifest_source(new)
+        self.svc.add_manifest_chunk(
+            "b", token, {"start_seq": 0, "shards": old[:3], "source": old_src}
+        )
+        self.assertIsNone(self.svc.claim_task("v", kind="shard"))
+        # new version: prefix is rolled back to seq 0 before appending
+        progress = self.svc.add_manifest_chunk(
+            "b", token, {"start_seq": 0, "shards": new[:2], "source": new_src}
+        )
+        self.assertEqual(progress["next_seq"], 2)
+        # and the remainder of the new version lands at seq 2
+        self.svc.add_manifest_chunk(
+            "b", token, {"start_seq": 2, "shards": new[2:], "source": new_src}
+        )
+        self.svc.complete_manifest("b", token, source=new_src)
+        batch = self.svc.get_batch("b")
+        self.assertEqual(batch["state"], "validating")
+        self.assertEqual(batch["total_shards"], len(new))
+        page = self.svc.list_shards("b", 0, 100)
+        self.assertEqual([s["payload"]["shard_id"] for s in page["shards"]],
+                         [s["shard_id"] for s in new])
+        self.assertEqual(self.svc.manifest_progress("b")["source"], new_src)
+        # the superseded version never becomes claimable
+        task = self.svc.claim_task("v", kind="shard")
+        self.assertEqual(task["payload"]["shard_id"], new[0]["shard_id"])
+
+    def test_shortened_manifest_needs_full_acceptance_then_completes(self):
+        self.svc.create_batch("b")
+        plan = self.svc.claim_task("p", kind="plan")
+        token = plan["claim_token"]
+        long_items = _shards(10)
+        short = long_items[:3]
+        self.svc.add_manifest_chunk(
+            "b", token,
+            {"start_seq": 0, "shards": long_items[:6],
+             "source": manifest_source(long_items)},
+        )
+        # a shortened re-plan must not complete with the stale accepted prefix
+        short_src = manifest_source(short)
+        with self.assertRaises(Conflict):
+            self.svc.complete_manifest("b", token, source=short_src)
+        self.assertEqual(self.svc.get_batch("b")["state"], "planning")
+        # the first chunk of the new version rolls the stale prefix back
+        self.assertEqual(self.svc.manifest_progress("b")["next_seq"], 6)
+        self.svc.add_manifest_chunk(
+            "b", token, {"start_seq": 0, "shards": short, "source": short_src}
+        )
+        self.assertEqual(self.svc.manifest_progress("b")["next_seq"], 3)
+        batch = self.svc.complete_manifest("b", token, source=short_src)
+        self.assertEqual(batch["state"], "validating")
+        self.assertEqual(batch["total_shards"], 3)
+        while True:
+            t = self.svc.claim_task("v", kind="shard")
+            if t is None:
+                break
+            self.svc.submit_shard(t["id"], t["claim_token"], "done", {})
+        self.assertEqual(self.svc.get_batch("b")["state"], "completed")
+        # dispatch matched the shortened manifest in order
+        page = self.svc.list_shards("b", 0, 100)
+        self.assertEqual([s["payload"]["shard_id"] for s in page["shards"]],
+                         [s["shard_id"] for s in short])
+        self.assertEqual([s["state"] for s in page["shards"]], [DONE] * 3)
+
+    def test_empty_manifest_overrides_stale_prefix(self):
+        self.svc.create_batch("b")
+        plan = self.svc.claim_task("p", kind="plan")
+        token = plan["claim_token"]
+        items = _shards(4)
+        self.svc.add_manifest_chunk(
+            "b", token,
+            {"start_seq": 0, "shards": items, "source": manifest_source(items)},
+        )
+        batch = self.svc.complete_manifest("b", token, source=manifest_source([]))
+        self.assertEqual(batch["state"], "completed")
+        self.assertEqual(batch["total_shards"], 0)
+        self.assertIsNone(self.svc.claim_task("v", kind="shard"))
+
+    def test_restart_keeps_manifest_source_for_resume(self):
+        items = _shards(8)
+        src = manifest_source(items)
+        self._begin_validating("b", items)
+        self.svc.claim_task("v", kind="shard")  # left claimed across restart
+        s = self.svc.claim_task("v", kind="shard")
+        self.svc.submit_shard(s["id"], s["claim_token"], "done", {})
+        self.svc.reset_claims_on_startup()
+        progress = self.svc.manifest_progress("b")
+        self.assertEqual(progress["next_seq"], 8)
+        self.assertEqual(progress["source"], src)
+        # a re-run of the same plan is a no-op resume: nothing to upload
+        nxt = self.svc.claim_task("v2", kind="shard")
+        self.assertIsNotNone(nxt)
+        self.svc.submit_shard(nxt["id"], nxt["claim_token"], "done", {})
+
+    def test_late_receipt_from_superseded_claim_is_rejected(self):
+        self.svc.create_batch("b")
+        plan = self.svc.claim_task("p", kind="plan")
+        self.svc.add_manifest_chunk(
+            "b", plan["claim_token"],
+            {"start_seq": 0, "shards": _shards(2),
+             "source": manifest_source(_shards(2))},
+        )
+        self.svc.complete_manifest("b", plan["claim_token"],
+                                   source=manifest_source(_shards(2)))
+        first = self.svc.claim_task("vA", kind="shard")
+        self.clock.advance(5.1)  # lease lapses; vB takes over
+        second = self.svc.claim_task("vB", kind="shard")
+        self.assertEqual(second["id"], first["id"])
+        self.svc.submit_shard(second["id"], second["claim_token"], "done", {})
+        # the superseded claim's late receipt must not be treated as a replay
+        with self.assertRaises(LeaseLost):
+            self.svc.submit_shard(first["id"], first["claim_token"], "done", {})
+        # but the very claim that produced the receipt may retry idempotently
+        replay = self.svc.submit_shard(second["id"], second["claim_token"],
+                                       "done", {})
+        self.assertEqual(replay["state"], DONE)
+
+    def test_complete_rejects_partially_staged_manifest(self):
+        self.svc.create_batch("b")
+        plan = self.svc.claim_task("p", kind="plan")
+        token = plan["claim_token"]
+        items = _shards(4)
+        src = manifest_source(items)
+        self.svc.add_manifest_chunk(
+            "b", token, {"start_seq": 0, "shards": items[:2], "source": src}
+        )
+        with self.assertRaises(Conflict):
+            self.svc.complete_manifest("b", token, source=src, declared_count=4)
+        self.assertEqual(self.svc.get_batch("b")["state"], "planning")
+        # the missing tail is appended and the full manifest is then accepted
+        self.svc.add_manifest_chunk(
+            "b", token, {"start_seq": 2, "shards": items[2:], "source": src}
+        )
+        batch = self.svc.complete_manifest("b", token, source=src, declared_count=4)
+        self.assertEqual(batch["state"], "validating")
+        self.assertEqual(batch["total_shards"], 4)
 
     def test_stats_report_in_flight(self):
         self.svc.create_batch("b1")
